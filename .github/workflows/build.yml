@@ -84,8 +84,20 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ steps.package.outputs.version }}
         run: |
-          gh release view latest >/dev/null 2>&1 || \
-            gh release create latest \
-              --title "ESP32-C3 MultiTool WebUI (latest build)" \
-              --notes "Automated build of commit ${{ github.sha }} (firmware v${VERSION})."
+          NOTES="Automated build of commit ${{ github.sha }} (firmware v${VERSION}). Assets: esp32c3_multitool_${VERSION}_app.bin (app-only / OTA), esp32c3_multitool_${VERSION}_merged.bin (full 4 MB flash image at 0x0), README.md, SHA256SUMS."
+          if gh release view latest >/dev/null 2>&1; then
+            gh release edit latest --title "ESP32-C3 MultiTool WebUI (latest build)" --notes "$NOTES"
+          else
+            gh release create latest --title "ESP32-C3 MultiTool WebUI (latest build)" --notes "$NOTES"
+          fi
+          # Remove firmware images from older versions so `latest` only carries this build.
+          for asset in $(gh release view latest --json assets --jq '.assets[].name'); do
+            case "$asset" in
+              esp32c3_multitool_*.bin)
+                if [ "$asset" != "esp32c3_multitool_${VERSION}_app.bin" ] && [ "$asset" != "esp32c3_multitool_${VERSION}_merged.bin" ]; then
+                  gh release delete-asset latest "$asset" -y
+                fi
+                ;;
+            esac
+          done
           gh release upload latest release/* --clobber
