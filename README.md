@@ -1,6 +1,6 @@
 # ESP32-C3 SuperMini MultiTool (Web UI)
 
-Standalone ESP32-C3 SuperMini firmware with a built-in, self-hosted web control panel. No serial console or companion app is needed: the radio loads its own Wi-Fi AP and serves the dashboard at `http://192.168.4.1/`.
+Standalone ESP32-C3 SuperMini firmware with a built-in, self-hosted web control panel. No serial console or companion app is needed: the radio loads its own Wi-Fi AP and serves the dashboard at `http://192.168.4.1/`. All Wi-Fi modes (and BLE advertising) run at the maximum transmit power supported by the chip (20 dBm).
 
 ## Features
 
@@ -11,6 +11,8 @@ Standalone ESP32-C3 SuperMini firmware with a built-in, self-hosted web control 
 - **Captive Portal** — open AP with wildcard DNS hijack and a sign-in page; submitted logins are shown in the control panel.
 - **Evil Twin** — clones the selected AP's SSID on its channel as an open AP with the captive portal, optionally deauthing clients from the real AP.
 - **BLE Spam** — rotating random BLE advertising addresses with Apple proximity/action, Google Fast Pair, Samsung watch, Microsoft Swift Pair and Flipper-style payloads.
+- **Wi-Fi repeater (NAT)** — AP+STA mode with lwIP NAPT: joins an upstream 2.4 GHz network and shares it through the local AP with its own DHCP server and upstream DNS. Optional custom local SSID/password, timed or until stopped.
+- **Maximum TX power** — every Wi-Fi mode (AP, attacks, portal, evil twin, home link, repeater) requests 20 dBm (`WIFI_POWER_20dBm`), the top of the ESP-IDF 5.5 mapping table for ESP32-C3; BLE spam advertises at 20 dBm.
 - **Wi-Fi OTA update** — upload an app-only `.bin` from the browser; it is written to the inactive OTA slot and the device reboots.
 - **Home Wi-Fi link** — optional AP+STA mode so the control panel and OTA are also reachable from your router's LAN.
 
@@ -30,7 +32,7 @@ Download the assets from the [`latest` release](../../releases/tag/latest):
 Full-image flash with esptool:
 
 ```bash
-esptool.py --chip esp32c3 --baud 460800 write_flash 0x0 esp32c3_multitool_1.0.0_merged.bin
+esptool.py --chip esp32c3 --baud 460800 write_flash 0x0 esp32c3_multitool_1.1.0_merged.bin
 ```
 
 If the USB serial port does not appear, hold **BOOT**, tap **RST**, then release **BOOT** to enter download mode. The firmware is built with USB CDC on boot enabled, so the serial console appears on the native USB port at 115200 baud after flashing.
@@ -53,6 +55,8 @@ If the USB serial port does not appear, hold **BOOT**, tap **RST**, then release
 - **BLE Spam:** keeps the normal AP online while advertising rotating BLE payloads. Choose a preset and duration, or set duration `0` and press **Stop**. The 2.4 GHz radio is shared with Wi-Fi, so web requests are slower while BLE spam runs.
 - **OTA Firmware Update:** upload the **app-only** `.bin` (not the merged 4 MB image). The progress bar shows upload state; the device reboots when flashing completes. If you are in portal/evil-twin mode, log in at `/admin` first.
 - **Home Wi-Fi (AP + STA):** joins your router while keeping `C3-MultiTool` online; the status bar shows the router IP to use for the UI/OTA. **Unlink / back to AP only** disconnects STA. Stopping an attack also returns to AP-only mode.
+- **Wi-Fi Repeater (NAT):** select an AP in the scan table (or type an SSID), enter the upstream password (empty for open networks), optionally set a separate local AP SSID/password and a duration (`0` = until Stop), then press **Start Repeater**. The firmware switches to AP+STA, keeps the local AP on `192.168.4.1`, enables lwIP NAPT once the upstream link gets an IP, and advertises the upstream DNS server to DHCP clients. Selecting a row in the scan table pins that AP's BSSID; a typed SSID uses the strongest scanned AP with that name when available. By default the local AP copies the upstream SSID/password, so your devices can use the same credentials as the original network; setting a separate local SSID/password gives the repeater its own name. The page at `192.168.4.1` / banner shows upstream IP, local AP name, NAT state, DHCP DNS and client count. If the local SSID changes, reconnect to it and open `http://192.168.4.1/` to stop. **Stop / Restore AP** (or `/api/stop`) disables NAPT, leaves STA mode and restores `C3-MultiTool`.
+- **Signal strength:** all Wi-Fi modes call `WiFi.setTxPower(WIFI_POWER_20dBm)`, raising the previous 8.5 dBm (idle/portal/evil) and 15 dBm (attacks) settings to 20 dBm, the maximum accepted by ESP-IDF 5.5 on ESP32-C3. The dashboard header shows the active TX power (`tx 20.0 dBm`). Use a stable 5 V USB supply rated for at least 500 mA, since TX peaks at 20 dBm are the highest current draw of the chip.
 
 ### Serial fallback (115200 baud)
 
@@ -81,6 +85,7 @@ All POST endpoints accept `application/x-www-form-urlencoded` and return JSON (`
 | POST | `/api/evil` | `idx` (or `ssid` + `ch`), `deauth=0\|1`, `duration` | Evil twin |
 | POST | `/api/stop` | — | Stop current activity and restore idle AP |
 | POST | `/api/wifi` | `ssid`, `pass` | Link router in AP+STA mode |
+| POST | `/api/repeater` | `ssid`, `pass`, `apssid` (optional), `appass` (optional), `duration` (default 0), `bssid` (optional) | Start NAT repeater (AP+STA + NAPT); local AP defaults to upstream SSID/password; `bssid` pins a scanned upstream AP |
 | POST | `/api/unlink` | — | Disconnect STA and restore AP-only mode |
 | POST | `/api/reboot` | — | Reboot the device |
 | GET | `/api/creds` | — | Captured portal entries |
@@ -121,15 +126,17 @@ The GitHub Actions workflow (`.github/workflows/build.yml`) compiles every push 
 .github/workflows/build.yml         CI build, merged image, rolling release
 esp32c3_multitool/
   esp32c3_multitool.ino             Arduino entry point
-  app.h / app.cpp                   Radio state machine, sniffer, deauth, beacon, portal, BLE, OTA, HTTP server
+  app.h / app.cpp                   Radio state machine, sniffer, deauth, beacon, portal, BLE, repeater/NAT, OTA, HTTP server
   web_assets.h                      Embedded dashboard and captive portal page
 ```
 
 ## Limitations
 
 - ESP32-C3 is a single-band 2.4 GHz, single-radio chip. Channel-hopping attacks (Deauth All, Beacon Spam) and scans interrupt AP connectivity; BLE and Wi-Fi share airtime.
+- Repeater mode is limited by the single radio: the local AP and upstream STA must share the upstream's channel, so real-world throughput is roughly halved, and upstream must be a 2.4 GHz network. The local AP subnet is `192.168.4.0/24`, so an upstream router using that same subnet cannot be repeated without changing one side. Clients that connect before the upstream link is up may keep the fallback DNS (`1.1.1.1`) until they renew their DHCP lease; reconnect if DNS does not work on a restricted network. The repeater config is RAM-only (lost on reboot).
 - Deauth/evil-twin effectiveness depends on client and AP support (WPA3/PMF and some patched clients ignore forged deauth frames).
 - Captured credentials and scan results live in RAM and are lost on reboot.
 - 5 GHz networks are not supported.
+- Maximum RF power is 20 dBm for Wi-Fi and BLE (ESP-IDF cap on ESP32-C3); actual radiated range depends on the antenna, enclosure and regulatory limits in your region.
 
 Built for security testing on networks you own or are authorized to assess.

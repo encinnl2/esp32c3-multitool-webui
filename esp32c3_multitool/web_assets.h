@@ -65,6 +65,7 @@ a{color:var(--acc2)}
   <span class="chip">ip <b id="mIp">-</b></span>
   <span class="chip">heap <b id="mHeap">-</b></span>
   <span class="chip">up <b id="mUp">-</b></span>
+  <span class="chip" id="mTx">tx <b>-</b></span>
   <span class="chip" id="mBle">ble <b>idle</b></span>
   <span class="chip" id="mSta">sta <b>off</b></span>
   <button class="danger ghost" id="btnReboot" style="margin-left:auto">Reboot</button>
@@ -169,6 +170,25 @@ a{color:var(--acc2)}
   </section>
 
   <section class="card">
+    <h2>Wi-Fi Repeater (NAT)</h2>
+    <p class="mono-sm" id="repInfo">Not active. Shares an upstream Wi-Fi network through a local NAT AP.</p>
+    <label>Upstream SSID</label>
+    <input type="text" id="repUpSsid" maxlength="32" placeholder="Select an AP above or type a network name">
+    <label>Upstream password</label>
+    <input type="password" id="repUpPass" maxlength="64" placeholder="Leave empty for an open network">
+    <div class="row">
+      <div><label>Local AP SSID (optional)</label><input type="text" id="repApSsid" maxlength="32" placeholder="Same as upstream"></div>
+      <div><label>Local AP password (optional)</label><input type="password" id="repApPass" maxlength="63" placeholder="Same as upstream"></div>
+    </div>
+    <div class="row"><div><label>Duration (s, 0 = until Stop)</label><input type="number" id="repDur" min="0" max="3600" value="0"></div></div>
+    <div class="btns">
+      <button class="primary" id="btnRepeater">Start Repeater</button>
+      <button class="danger" id="btnRepStop">Stop Repeater</button>
+    </div>
+    <p class="note">Joins the upstream 2.4 GHz network and shares it via NAT; DHCP clients get the upstream DNS. Selecting an AP in the scan table pins its BSSID and channel. By default the local AP reuses the upstream SSID and password (or stays open for an open upstream) and runs at <b>http://192.168.4.1/</b>; set a separate local SSID/password to keep a distinct AP name. If the local AP changes, reconnect to it to control or stop the repeater. Single radio: throughput is roughly halved.</p>
+  </section>
+
+  <section class="card">
     <h2>Home Wi-Fi (AP + STA)</h2>
     <p class="mono-sm" id="staInfo">Not linked. Linking keeps the C3 AP online and joins your router so OTA works from your LAN.</p>
     <label>Router SSID</label><input type="text" id="wifiSsid" maxlength="32">
@@ -183,18 +203,19 @@ a{color:var(--acc2)}
 <div id="toast"></div>
 <script>
 const $=id=>document.getElementById(id);
-let st={},aps=[],sel=-1,timer=null,apsAt=0,scanWas=false;
+let st={},aps=[],sel=-1,timer=null,apsAt=0,scanWas=false,repBssid='';
 function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 function toast(msg,bad){const t=$('toast');t.textContent=msg;t.className='show'+(bad?' bad':'');clearTimeout(timer);timer=setTimeout(()=>{t.className='';},3200);}
 async function getJSON(u){const r=await fetch(u,{cache:'no-store'});if(!r.ok)throw new Error('HTTP '+r.status);return r.json();}
 async function post(u,data){const r=await fetch(u,{method:'POST',cache:'no-store',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams(data||{})});let j={};try{j=await r.json();}catch(e){}if(!r.ok||!j.ok)throw new Error(j.error||('HTTP '+r.status));return j;}
 function fmtUp(s){s=Math.max(0,s|0);const h=(s/3600)|0,m=((s%3600)/60)|0,x=s%60;return (h?h+'h ':'')+m+'m '+x+'s';}
-function modeLabel(m){return ({IDLE_AP:'IDLE / AP',DEAUTH:'DEAUTH',DEAUTH_ALL:'DEAUTH ALL',BEACON:'BEACON SPAM',PORTAL:'CAPTIVE PORTAL',EVIL_TWIN:'EVIL TWIN',BLE_SPAM:'BLE SPAM'}[m]||m||'-');}
+function modeLabel(m){return ({IDLE_AP:'IDLE / AP',DEAUTH:'DEAUTH',DEAUTH_ALL:'DEAUTH ALL',BEACON:'BEACON SPAM',PORTAL:'CAPTIVE PORTAL',EVIL_TWIN:'EVIL TWIN',BLE_SPAM:'BLE SPAM',REPEATER:'REPEATER'}[m]||m||'-');}
 function renderStatus(){
   $('mMode').textContent=modeLabel(st.mode);
-  $('mIp').textContent=st.staIp||st.ip||'-';
+  $('mIp').textContent=(st.mode==='REPEATER'?st.ip:(st.staIp||st.ip))||'-';
   $('mHeap').textContent=Math.round((st.heap||0)/1024)+' KB';
   $('mUp').textContent=fmtUp(st.uptime||0);
+  $('mTx').innerHTML='tx <b>'+(typeof st.txPower==='number'?st.txPower.toFixed(1):'-')+' dBm</b>';
   $('mBle').className='chip'+(st.ble?' hot':'');
   $('mBle').innerHTML='ble <b>'+(st.ble?(esc(st.bleMode||'on')):'idle')+'</b>';
   $('mSta').className='chip'+(st.staConnected?' on':'');
@@ -207,6 +228,10 @@ function renderStatus(){
     if(st.attackEndsIn>0)t+=' - '+st.attackEndsIn+'s left';
     else if(st.attackEndsIn<0)t+=' - running until Stop / reset';
     if(st.mode==='PORTAL'||st.mode==='EVIL_TWIN')t+=' - control panel: /admin (admin / c3admin)';
+    if(st.mode==='REPEATER'){
+      t+=' - local AP "'+(st.apSsid||'')+'" at http://'+st.ip+'/ - NAT '+(st.repeaterNapt?'on':'off');
+      if(st.repeaterError)t+=' - '+st.repeaterError;
+    }
   }
   if(st.ble)t+=(t?' | ':'')+'BLE spam running ('+(st.bleBursts||0)+' bursts)';
   $('banner').className='banner'+(t?' show':'');
@@ -222,15 +247,32 @@ function renderStatus(){
   $('btnBleStop').disabled=!st.ble;
   $('btnPortal').disabled=!idle||st.ble;
   $('btnEvil').disabled=!idle||st.ble||sel<0;
+  $('btnRepeater').disabled=!idle||st.ble;
+  $('btnRepStop').disabled=st.mode!=='REPEATER';
+  $('btnWifi').disabled=!idle||st.ble;
   $('bleInfo').textContent=st.ble?('Active: '+(st.bleBursts||0)+' bursts'+(st.bleError?(' - '+st.bleError):'')):'Idle. Wi-Fi + BLE share the same 2.4 GHz radio on the ESP32-C3; the softAP stays online while BLE advertises.';
   $('staInfo').textContent=st.staConnected?('Linked to "'+(st.staSsid||'')+'" at '+st.staIp):(st.staConnecting?'Connecting to "'+(st.staSsid||'')+'"...':'Not linked. Linking keeps the C3 AP online and joins your router so OTA works from your LAN.');
+  if(st.mode==='REPEATER'){
+    let s='Active: upstream "'+(st.staSsid||'')+'"';
+    s+=st.staConnected?(' ('+st.staIp+')'):' (connecting)';
+    s+=' -> local AP "'+(st.apSsid||'')+'" at '+st.ip;
+    s+=' | NAT '+(st.repeaterNapt?'on':'off');
+    if(st.repeaterDns)s+=' | DHCP DNS '+st.repeaterDns;
+    s+=' | AP clients '+(st.apClients||0);
+    if(st.repeaterError)s+=' | '+st.repeaterError;
+    $('repInfo').textContent=s;
+  }else if(st.staConnecting){
+    $('repInfo').textContent='Connecting to upstream "'+(st.staSsid||'')+'"...';
+  }else{
+    $('repInfo').textContent='Not active. Shares an upstream Wi-Fi network through a local NAT AP.';
+  }
 }
 function renderAps(){
   const b=$('apBody');
   if(sel>=aps.length)sel=-1;
   if(!aps.length){b.innerHTML='<tr><td colspan="6" class="mono-sm">No networks found.</td></tr>';return;}
   b.innerHTML=aps.map((a,i)=>'<tr data-i="'+i+'" class="'+(i===sel?'sel':'')+'"><td><input type="radio" name="ap" '+(i===sel?'checked':'')+'></td><td>'+esc(a.ssid||'(hidden)')+'</td><td>'+esc(a.bssid)+'</td><td>'+a.ch+'</td><td>'+a.rssi+'</td><td><span class="pill">'+esc(a.enc)+'</span></td></tr>').join('');
-  b.querySelectorAll('tr').forEach(tr=>tr.onclick=()=>{sel=parseInt(tr.dataset.i,10);renderAps();renderStatus();});
+  b.querySelectorAll('tr').forEach(tr=>tr.onclick=()=>{sel=parseInt(tr.dataset.i,10);renderAps();renderStatus();const a=aps[sel];if(a&&a.ssid){$('repUpSsid').value=a.ssid;repBssid=a.bssid||'';}});
 }
 function renderCreds(list){
   const b=$('credBody');
@@ -254,6 +296,17 @@ $('btnReboot').onclick=()=>{action(()=>post('/api/reboot',{}),'Rebooting...');};
 $('bannerStop').onclick=()=>{action(()=>post('/api/stop',{}),'Stopping and restoring AP');};
 $('btnWifi').onclick=()=>{const ssid=$('wifiSsid').value.trim();if(!ssid)return toast('Enter a router SSID',true);action(()=>post('/api/wifi',{ssid:ssid,pass:$('wifiPass').value}),'Connecting to router (AP stays online)');};
 $('btnUnlink').onclick=()=>{action(()=>post('/api/unlink',{}),'Unlinking and restoring AP');};
+$('repUpSsid').addEventListener('input',()=>{repBssid='';});
+$('btnRepeater').onclick=()=>{
+  const ssid=$('repUpSsid').value.trim();
+  if(!ssid)return toast('Enter or select an upstream SSID',true);
+  const p=$('repUpPass').value;
+  if(p.length&&p.length<8)return toast('Upstream password must be empty or at least 8 characters',true);
+  const ap=$('repApPass').value;
+  if(ap.length&&ap.length<8)return toast('Local AP password must be empty or at least 8 characters',true);
+  action(()=>post('/api/repeater',{ssid:ssid,pass:p,apssid:$('repApSsid').value.trim(),appass:ap,duration:$('repDur').value,bssid:repBssid}),'Repeater starting - reconnect to the local AP if its SSID/password changes');
+};
+$('btnRepStop').onclick=()=>{action(()=>post('/api/stop',{}),'Stopping repeater and restoring AP');};
 $('btnOta').onclick=()=>{
   const f=$('fwFile').files[0];
   if(!f)return toast('Choose a firmware .bin file first',true);

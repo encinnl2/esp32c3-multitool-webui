@@ -12,13 +12,15 @@
 #include <NimBLEServer.h>
 #include <esp_wifi.h>
 #include <esp_mac.h>
+#include <esp_netif.h>
+#include <lwip/ip_addr.h>
 #include <esp_random.h>
 #include <vector>
 
 // ---------------------------------------------------------------------------
 // Configuration
 // ---------------------------------------------------------------------------
-#define FW_VERSION_STR   "1.0.0"
+#define FW_VERSION_STR   "1.1.0"
 #define AP_SSID_DEFAULT  "C3-MultiTool"
 #define AP_PASS_DEFAULT  "multitool123"
 #define AP_CHANNEL_DEF   1
@@ -34,6 +36,8 @@
 
 static const IPAddress AP_IP(192, 168, 4, 1);
 static const IPAddress AP_MASK(255, 255, 255, 0);
+static const IPAddress AP_DHCP_START(192, 168, 4, 2);
+static const IPAddress REPEATER_DEFAULT_DNS(1, 1, 1, 1);
 static const uint8_t BCAST_MAC[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 
 static WebServer server(80);
@@ -49,7 +53,8 @@ enum Mode : uint8_t {
   MODE_BEACON,
   MODE_PORTAL,
   MODE_EVIL,
-  MODE_BLE
+  MODE_BLE,
+  MODE_REPEATER
 };
 
 static Mode currentMode = MODE_IDLE_AP;
@@ -70,13 +75,14 @@ static bool scanInProgress = false;
 
 enum PendingType : uint8_t {
   ACT_NONE = 0, ACT_SCAN, ACT_DEAUTH, ACT_DEAUTH_ALL, ACT_BEACON,
-  ACT_BLE, ACT_PORTAL, ACT_EVIL, ACT_STOP, ACT_WIFI, ACT_UNLINK, ACT_REBOOT
+  ACT_BLE, ACT_PORTAL, ACT_EVIL, ACT_STOP, ACT_WIFI, ACT_UNLINK, ACT_REBOOT,
+  ACT_REPEATER
 };
 struct PendingAction {
   PendingType type = ACT_NONE;
   uint32_t due = 0;
   int a = 0, b = 0, c = 0, d = 1;
-  String s1, s2;
+  String s1, s2, s3, s4, s5;
 };
 static PendingAction pending;
 
@@ -139,6 +145,15 @@ static bool staConnecting = false;
 static uint32_t staConnectStart = 0;
 static String staTargetSsid;
 
+// Repeater (AP+STA with NAPT)
+static bool repeaterNapt = false;
+static String repeaterUpSsid;
+static String repeaterApSsid;
+static String repeaterError;
+static IPAddress repeaterDhcpDns(0, 0, 0, 0);
+static bool repeaterDnsSynced = false;
+static uint32_t repeaterNextNaptTry = 0;
+
 // OTA upload state
 static bool updateRejected = false;
 static bool updateSuccess = false;
@@ -178,6 +193,7 @@ static const char *modeToStr(Mode m) {
     case MODE_PORTAL:     return "PORTAL";
     case MODE_EVIL:       return "EVIL_TWIN";
     case MODE_BLE:        return "BLE_SPAM";
+    case MODE_REPEATER:   return "REPEATER";
   }
   return "UNKNOWN";
 }
@@ -185,6 +201,23 @@ static const char *modeToStr(Mode m) {
 static void macToStr(const uint8_t *mac, char out[18]) {
   snprintf(out, 18, "%02X:%02X:%02X:%02X:%02X:%02X",
            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+}
+
+static bool parseMac(const String &s, uint8_t out[6]) {
+  if (s.length() != 17) return false;
+  unsigned int b[6];
+  char sep[5];
+  if (sscanf(s.c_str(), "%2x%c%2x%c%2x%c%2x%c%2x%c%2x",
+             &b[0], &sep[0], &b[1], &sep[1], &b[2], &sep[2],
+             &b[3], &sep[3], &b[4], &sep[4], &b[5]) != 11) return false;
+  for (int i = 0; i < 5; i++) {
+    if (sep[i] != ':') return false;
+  }
+  for (int i = 0; i < 6; i++) {
+    if (b[i] > 0xFF) return false;
+    out[i] = (uint8_t)b[i];
+  }
+  return true;
 }
 
 static String jsonEscape(const String &in) {
@@ -382,19 +415,74 @@ static void stopBleSpam() {
   if (wasBle) Serial.println(F("[ble] spam stopped"));
 }
 
+// Run every Wi-Fi mode at the maximum supported TX power. The IDF range is
+// 2-20 dBm in 0.25 dBm steps; 80 (20 dBm) is the top of the mapping table and
+// the configured PHY limit for ESP32-C3 (CONFIG_ESP_PHY_MAX_WIFI_TX_POWER=20).
+static void applyMaxTxPower() {
+  WiFi.setTxPower(WIFI_POWER_20dBm);
+}
+
+static void disableNapt() {
+  if (!repeaterNapt) return;
+  WiFi.AP.enableNAPT(false);
+  repeaterNapt = false;
+}
+
+// Configure the DNS server advertised by the softAP DHCP server. ESP-IDF
+// requires the DHCP server to be stopped while changing the option mask, so
+// stop it, update the option/DNS and start it again. With enable=false the
+// default behaviour is restored (DNS offer off, AP IP used as fallback via
+// CONFIG_LWIP_DHCPS_ADD_DNS). esp_netif_set_dns_info rejects 0.0.0.0, so the
+// server address is only set when enabling.
+static bool setApDhcpDns(bool enable, IPAddress dns) {
+  esp_netif_t *apNetif = WiFi.AP.netif();
+  if (!apNetif) return false;
+  esp_err_t err = esp_netif_dhcps_stop(apNetif);
+  if (err && err != ESP_ERR_ESP_NETIF_DHCP_ALREADY_STOPPED) {
+    Serial.printf("[dhcp] DHCPS stop failed: %s\n", esp_err_to_name(err));
+    return false;
+  }
+  uint8_t offer = enable ? 0x02 : 0x00;  // OFFER_DNS
+  err = esp_netif_dhcps_option(apNetif, ESP_NETIF_OP_SET, ESP_NETIF_DOMAIN_NAME_SERVER,
+                               &offer, sizeof(offer));
+  if (err == ESP_OK && enable) {
+    esp_netif_dns_info_t d = {};
+    d.ip.type = IPADDR_TYPE_V4;
+    d.ip.u_addr.ip4.addr = static_cast<uint32_t>(dns);
+    err = esp_netif_set_dns_info(apNetif, ESP_NETIF_DNS_MAIN, &d);
+  }
+  esp_err_t startErr = esp_netif_dhcps_start(apNetif);
+  if (startErr && startErr != ESP_ERR_ESP_NETIF_DHCP_ALREADY_STARTED) err = startErr;
+  if (err) Serial.printf("[dhcp] AP DNS option failed: %s\n", esp_err_to_name(err));
+  return err == ESP_OK;
+}
+
 static void startIdleAP() {
   stopBleSpam();
+  disableNapt();
   dnsServer.stop();
   esp_wifi_set_promiscuous(false);
   deauthClientsSeen = 0;
   evilDeauthEnabled = false;
   portalSsid = "";
+  repeaterUpSsid = "";
+  repeaterApSsid = "";
+  repeaterError = "";
+  bool hadRepeaterDns = (repeaterDhcpDns != IPAddress(0, 0, 0, 0));
+  staConnecting = false;
+  if (WiFi.getMode() & WIFI_MODE_STA) {
+    WiFi.disconnect(false, false);
+    delay(20);
+  }
   WiFi.setSleep(false);
   WiFi.mode(WIFI_AP);
   WiFi.softAP(AP_SSID_DEFAULT, AP_PASS_DEFAULT, AP_CHANNEL_DEF, 0, 4, false, WIFI_AUTH_WPA2_PSK);
   esp_wifi_set_channel(AP_CHANNEL_DEF, WIFI_SECOND_CHAN_NONE);
   WiFi.softAPConfig(AP_IP, AP_IP, AP_MASK);
-  WiFi.setTxPower(WIFI_POWER_8_5dBm);
+  if (hadRepeaterDns) setApDhcpDns(false, IPAddress(0, 0, 0, 0));
+  repeaterDhcpDns = IPAddress(0, 0, 0, 0);
+  repeaterDnsSynced = false;
+  applyMaxTxPower();
   currentMode = MODE_IDLE_AP;
   attackEndsAt = 0;
 }
@@ -411,7 +499,7 @@ static void enterAttackBase(uint8_t ch) {
   WiFi.softAP(AP_SSID_DEFAULT, AP_PASS_DEFAULT, ch, 0, 4, false, WIFI_AUTH_WPA2_PSK);
   esp_wifi_set_channel(ch, WIFI_SECOND_CHAN_NONE);
   WiFi.softAPConfig(AP_IP, AP_IP, AP_MASK);
-  WiFi.setTxPower(WIFI_POWER_15dBm);
+  applyMaxTxPower();
   portENTER_CRITICAL(&sniffMux);
   seenApHead = 0; seenApCount = 0;
   seenClientHead = 0; seenClientCount = 0;
@@ -806,7 +894,7 @@ static void execPortal(const String &ssidIn, int ch, int duration) {
   WiFi.softAP(ssid.c_str(), nullptr, ch, 0, 8, false, WIFI_AUTH_OPEN);
   esp_wifi_set_channel(ch, WIFI_SECOND_CHAN_NONE);
   WiFi.softAPConfig(AP_IP, AP_IP, AP_MASK);
-  WiFi.setTxPower(WIFI_POWER_8_5dBm);
+  applyMaxTxPower();
   delay(30);
   dnsServer.start(53, "*", WiFi.softAPIP());
   currentMode = MODE_PORTAL;
@@ -848,7 +936,7 @@ static void execEvil(int idx, int duration, bool deauth, const String &manualSsi
   WiFi.softAP(ssid.c_str(), nullptr, ch, 0, 8, false, WIFI_AUTH_OPEN);
   esp_wifi_set_channel(ch, WIFI_SECOND_CHAN_NONE);
   WiFi.softAPConfig(AP_IP, AP_IP, AP_MASK);
-  WiFi.setTxPower(WIFI_POWER_8_5dBm);
+  applyMaxTxPower();
   delay(30);
 
   if (evilDeauthEnabled) {
@@ -923,7 +1011,7 @@ static void runScan() {
     WiFi.softAP(AP_SSID_DEFAULT, AP_PASS_DEFAULT, AP_CHANNEL_DEF, 0, 4, false, WIFI_AUTH_WPA2_PSK);
     esp_wifi_set_channel(AP_CHANNEL_DEF, WIFI_SECOND_CHAN_NONE);
     WiFi.softAPConfig(AP_IP, AP_IP, AP_MASK);
-    WiFi.setTxPower(WIFI_POWER_8_5dBm);
+    applyMaxTxPower();
   }
   scanInProgress = false;
   scanDone = true;
@@ -941,6 +1029,7 @@ static void execWifiLink(const String &ssid, const String &pass) {
   currentMode = MODE_IDLE_AP;
   attackEndsAt = 0;
   WiFi.mode(WIFI_AP_STA);
+  applyMaxTxPower();
   WiFi.setSleep(false);
   staTargetSsid = ssid;
   staConnecting = true;
@@ -957,7 +1046,183 @@ static void execUnlink() {
   Serial.println(F("[wifi] unlinked, AP restored"));
 }
 
+// ---------------------------------------------------------------------------
+// Wi-Fi repeater (AP + STA with NAPT): clients of the local AP share the
+// upstream STA connection through NAT, with DHCP and DNS served locally.
+// ---------------------------------------------------------------------------
+static void enableRepeaterNapt() {
+  IPAddress dns = WiFi.dnsIP();
+  if (dns == IPAddress(0, 0, 0, 0)) dns = REPEATER_DEFAULT_DNS;
+  bool dnsOk = true;
+  if (dns != repeaterDhcpDns) {
+    if (setApDhcpDns(true, dns)) {
+      repeaterDhcpDns = dns;
+      Serial.printf("[repeater] DHCP DNS set to %s\n", repeaterDhcpDns.toString().c_str());
+    } else {
+      dnsOk = false;
+      Serial.printf("[repeater] keeping DHCP DNS %s (failed to set %s)\n",
+                    repeaterDhcpDns.toString().c_str(), dns.toString().c_str());
+    }
+  }
+  repeaterDnsSynced = dnsOk;
+  if (!dnsOk) {
+    repeaterError = "DHCP DNS update failed";
+  } else if (repeaterNapt) {
+    repeaterError = "";
+    return;
+  }
+  if (repeaterNapt) return;
+  if (WiFi.AP.enableNAPT(true)) {
+    repeaterNapt = true;
+    if (dnsOk) repeaterError = "";
+    Serial.printf("[repeater] upstream online, NAPT enabled, dhcp dns=%s\n",
+                  repeaterDhcpDns.toString().c_str());
+  } else {
+    repeaterError = "NAT enable failed";
+    Serial.println(F("[repeater] failed to enable NAPT"));
+  }
+}
+
+static void execRepeater(const String &upSsid, const String &upPass, const String &apSsidIn,
+                         const String &apPassIn, const String &bssidIn) {
+  stopBleSpam();
+  dnsServer.stop();
+  esp_wifi_set_promiscuous(false);
+  disableNapt();
+  portalSsid = "";
+  evilDeauthEnabled = false;
+  staConnecting = false;
+
+  String apSsid = apSsidIn.length() ? apSsidIn : upSsid;
+  if (apSsid.length() > 32) apSsid = apSsid.substring(0, 32);
+  String apPass = apPassIn.length() ? apPassIn : upPass;
+  if (apPass.length() > 63) apPass = apPass.substring(0, 63);
+  wifi_auth_mode_t auth = (apPass.length() >= 8) ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
+  const char *apPassPtr = (auth == WIFI_AUTH_OPEN) ? nullptr : apPass.c_str();
+
+  // Pin the scanned BSSID of the upstream network when known. This also
+  // prevents the STA from associating with the local softAP when the local AP
+  // reuses the upstream SSID. The STA scans all channels (channel 0) so it
+  // still finds the network if the cached channel is stale; the local AP
+  // starts on the scanned channel when known.
+  uint8_t upBssid[6] = {0};
+  bool hasBssid = parseMac(bssidIn, upBssid);
+  uint8_t apCh = 1;
+  bool chKnown = false;
+  if (hasBssid) {
+    for (int i = 0; i < scanCount; i++) {
+      if (memcmp(scanResults[i].bssid, upBssid, 6) == 0) {
+        if (scanResults[i].channel >= 1 && scanResults[i].channel <= 13) {
+          apCh = scanResults[i].channel;
+          chKnown = true;
+        }
+        break;
+      }
+    }
+  } else {
+    // No explicit BSSID: pin the strongest scanned AP with this SSID.
+    int bestRssi = -1000;
+    for (int i = 0; i < scanCount; i++) {
+      if (scanResults[i].ssid == upSsid && scanResults[i].rssi > bestRssi) {
+        memcpy(upBssid, scanResults[i].bssid, 6);
+        hasBssid = true;
+        bestRssi = scanResults[i].rssi;
+        if (scanResults[i].channel >= 1 && scanResults[i].channel <= 13) {
+          apCh = scanResults[i].channel;
+          chKnown = true;
+        }
+      }
+    }
+  }
+  if (!chKnown) {
+    for (int i = 0; i < scanCount; i++) {
+      if (scanResults[i].ssid == upSsid &&
+          scanResults[i].channel >= 1 && scanResults[i].channel <= 13) {
+        apCh = scanResults[i].channel;
+        break;
+      }
+    }
+  }
+
+  WiFi.setSleep(false);
+  if (WiFi.getMode() & WIFI_MODE_STA) {
+    WiFi.disconnect(false, false);
+    delay(20);
+  }
+  WiFi.mode(WIFI_AP);
+  bool apOk = WiFi.softAP(apSsid.c_str(), apPassPtr, apCh, 0, 8, false, auth);
+  if (apOk) esp_wifi_set_channel(apCh, WIFI_SECOND_CHAN_NONE);
+  if (apOk) apOk = WiFi.softAPConfig(AP_IP, AP_IP, AP_MASK, AP_DHCP_START, REPEATER_DEFAULT_DNS);
+  WiFi.mode(WIFI_AP_STA);
+  applyMaxTxPower();
+
+  repeaterUpSsid = upSsid;
+  repeaterApSsid = apSsid;
+  repeaterDhcpDns = REPEATER_DEFAULT_DNS;
+  repeaterDnsSynced = false;
+  repeaterNapt = false;
+  repeaterError = apOk ? "" : "Local AP start failed";
+  repeaterNextNaptTry = 0;
+
+  currentMode = MODE_REPEATER;
+  attackEndsAt = 0;
+  staTargetSsid = upSsid;
+  staConnecting = true;
+  staConnectStart = millis();
+
+  const char *upPassPtr = upPass.length() ? upPass.c_str() : nullptr;
+  wl_status_t beginStatus = WiFi.begin(upSsid.c_str(), upPassPtr, 0,
+                                       hasBssid ? upBssid : nullptr, true);
+  if (beginStatus == WL_CONNECT_FAILED && repeaterError.length() == 0) {
+    repeaterError = "Failed to start upstream connection";
+  }
+
+  char macStr[18] = "auto";
+  if (hasBssid) macToStr(upBssid, macStr);
+  Serial.printf("[repeater] AP '%s' ch=%d auth=%s -> upstream '%s' bssid=%s\n",
+                apSsid.c_str(), apCh, auth == WIFI_AUTH_OPEN ? "OPEN" : "WPA2",
+                upSsid.c_str(), macStr);
+}
+
+static void loopRepeater() {
+  if (currentMode != MODE_REPEATER) return;
+  wl_status_t status = WiFi.status();
+  if (status == WL_CONNECTED) {
+    staConnecting = false;
+    if (!repeaterNapt || !repeaterDnsSynced) {
+      uint32_t now = millis();
+      if ((int32_t)(now - repeaterNextNaptTry) >= 0) {
+        repeaterNextNaptTry = now + 3000;
+        enableRepeaterNapt();
+      }
+    }
+    return;
+  }
+  disableNapt();
+  if (!staConnecting) {
+    // Upstream link just dropped; restart the retry timer from now.
+    staConnecting = true;
+    staConnectStart = millis();
+  }
+  if (status == WL_NO_SSID_AVAIL) {
+    repeaterError = "Upstream SSID not found";
+  } else if (status == WL_CONNECT_FAILED) {
+    repeaterError = "Upstream connect failed (check password)";
+  } else if (status == WL_CONNECTION_LOST) {
+    repeaterError = "Upstream connection lost";
+  } else if (repeaterError.length() == 0) {
+    repeaterError = "Connecting to upstream...";
+  }
+  uint32_t now = millis();
+  if (now - staConnectStart > 15000UL) {
+    staConnectStart = now;
+    Serial.printf("[repeater] retrying upstream '%s'\n", repeaterUpSsid.c_str());
+    WiFi.reconnect();
+  }
+}
+
 static void loopSta() {
+  if (currentMode == MODE_REPEATER) return;
   if (!staConnecting) return;
   if (WiFi.status() == WL_CONNECTED) {
     staConnecting = false;
@@ -1069,6 +1334,11 @@ static void executePending() {
     case ACT_REBOOT:
       ESP.restart();
       break;
+    case ACT_REPEATER:
+      if (currentMode != MODE_IDLE_AP || bleActive || scanInProgress) break;
+      execRepeater(p.s1, p.s2, p.s3, p.s4, p.s5);
+      setAttackEnd(p.b);
+      break;
     default:
       break;
   }
@@ -1160,7 +1430,7 @@ static void handleAdmin() {
 static void handleStatus() {
   if (!requireAdmin()) return;
   String j;
-  j.reserve(760);
+  j.reserve(1024);
   j += "{\"fw\":\"" FW_VERSION_STR "\"";
   j += ",\"mode\":\""; j += modeToStr(currentMode); j += "\"";
   j += ",\"modeId\":"; j += (int)currentMode;
@@ -1178,6 +1448,16 @@ static void handleStatus() {
   if (linked) j += jsonEscape(WiFi.SSID());
   else if (staConnecting) j += jsonEscape(staTargetSsid);
   j += "\"";
+
+  bool rep = (currentMode == MODE_REPEATER);
+  j += ",\"repeater\":"; j += rep ? "true" : "false";
+  j += ",\"repeaterNapt\":"; j += repeaterNapt ? "true" : "false";
+  j += ",\"repeaterDns\":\""; j += rep ? repeaterDhcpDns.toString() : String(""); j += "\"";
+  j += ",\"repeaterError\":\""; j += jsonEscape(rep ? repeaterError : String("")); j += "\"";
+
+  int txQ = (int)WiFi.getTxPower();
+  int txTenths = (txQ * 10) / 4;
+  j += ",\"txPower\":"; j += txTenths / 10; j += "."; j += txTenths % 10;
 
   j += ",\"ble\":"; j += bleActive ? "true" : "false";
   j += ",\"bleMode\":\""; j += blePresetName(blePresetMode); j += "\"";
@@ -1337,7 +1617,7 @@ static void handleStop() {
   if (!requireAdmin()) return;
   if (pending.type == ACT_SCAN || pending.type == ACT_DEAUTH || pending.type == ACT_DEAUTH_ALL ||
       pending.type == ACT_BEACON || pending.type == ACT_BLE || pending.type == ACT_PORTAL ||
-      pending.type == ACT_EVIL) {
+      pending.type == ACT_EVIL || pending.type == ACT_REPEATER) {
     pending.type = ACT_NONE;
   }
   scheduleAction(ACT_STOP, 200);
@@ -1357,6 +1637,47 @@ static void handleWifi() {
   pending.s1 = ssid;
   pending.s2 = pass;
   scheduleAction(ACT_WIFI, 300);
+  sendOk();
+}
+
+static void handleRepeater() {
+  if (!requireAdmin()) return;
+  if (!canStartWifiAttack()) return;
+  String upSsid = server.hasArg("ssid") ? server.arg("ssid") : String("");
+  upSsid.trim();
+  if (upSsid.length() == 0) { sendError(400, "Upstream SSID required"); return; }
+  if (upSsid.length() > 32) { sendError(400, "Upstream SSID too long (max 32)"); return; }
+  String upPass = server.hasArg("pass") ? server.arg("pass") : String("");
+  if (upPass.length() > 64) { sendError(400, "Upstream password too long (max 64)"); return; }
+  if (upPass.length() > 0 && upPass.length() < 8) {
+    sendError(400, "Upstream password must be empty (open) or at least 8 characters");
+    return;
+  }
+  String apSsid = server.hasArg("apssid") ? server.arg("apssid") : String("");
+  apSsid.trim();
+  if (apSsid.length() > 32) { sendError(400, "Local AP SSID too long (max 32)"); return; }
+  String apPass = server.hasArg("appass") ? server.arg("appass") : String("");
+  if (apPass.length() > 63) { sendError(400, "Local AP password too long (max 63)"); return; }
+  if (apPass.length() > 0 && apPass.length() < 8) {
+    sendError(400, "Local AP password must be empty or at least 8 characters");
+    return;
+  }
+  String bssid = server.hasArg("bssid") ? server.arg("bssid") : String("");
+  bssid.trim();
+  bssid.toUpperCase();
+  uint8_t mac[6];
+  if (bssid.length() && !parseMac(bssid, mac)) {
+    sendError(400, "Invalid BSSID (expected AA:BB:CC:DD:EE:FF)");
+    return;
+  }
+  int dur = argDuration(0);
+  pending.s1 = upSsid;
+  pending.s2 = upPass;
+  pending.s3 = apSsid;
+  pending.s4 = apPass;
+  pending.s5 = bssid;
+  pending.b = dur;
+  scheduleAction(ACT_REPEATER, 350);
   sendOk();
 }
 
@@ -1515,6 +1836,7 @@ static void registerRoutes() {
   server.on("/api/evil", HTTP_POST, handleEvil);
   server.on("/api/stop", HTTP_POST, handleStop);
   server.on("/api/wifi", HTTP_POST, handleWifi);
+  server.on("/api/repeater", HTTP_POST, handleRepeater);
   server.on("/api/unlink", HTTP_POST, handleUnlink);
   server.on("/api/reboot", HTTP_POST, handleReboot);
   server.on("/api/creds", HTTP_GET, handleCreds);
@@ -1606,6 +1928,7 @@ static void loopCurrentMode() {
     case MODE_BEACON:     runBeaconStep(); break;
     case MODE_EVIL:       runEvilDeauthStep(); break;
     case MODE_BLE:        loopBleSpam(); break;
+    case MODE_REPEATER:   loopRepeater(); break;
     default: break;
   }
 }
@@ -1616,7 +1939,7 @@ void appSetup() {
   while (!Serial && millis() - t0 < 1200) delay(10);
   Serial.println();
   Serial.println(F("=== ESP32-C3 SuperMini MultiTool ==="));
-  Serial.println(F("fw " FW_VERSION_STR " - BLE spam, deauth, beacon spam, portal, evil twin, OTA"));
+  Serial.println(F("fw " FW_VERSION_STR " - BLE spam, deauth, beacon, portal, evil twin, repeater, OTA (TX max)"));
 
   WiFi.persistent(false);
   WiFi.setHostname("c3-multitool");
