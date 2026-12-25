@@ -1,0 +1,6 @@
+build/
+release/
+.venv-esptool/
+*.bin
+*.elf
+*.map

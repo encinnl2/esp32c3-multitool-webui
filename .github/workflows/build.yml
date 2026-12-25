@@ -1,0 +1,91 @@
+name: Build ESP32-C3 MultiTool WebUI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install arduino-cli
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL https://raw.githubusercontent.com/arduino/arduino-cli/master/install.sh -o /tmp/install-arduino-cli.sh
+          BINDIR="$HOME/.local/bin" sh /tmp/install-arduino-cli.sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Install ESP32 Arduino core 3.3.4
+        run: |
+          arduino-cli config init --overwrite
+          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32@3.3.4
+
+      - name: Install NimBLE-Arduino 2.3.8
+        run: arduino-cli lib install "NimBLE-Arduino@2.3.8"
+
+      - name: Compile firmware
+        run: |
+          arduino-cli compile \
+            --fqbn "esp32:esp32:esp32c3:FlashSize=4M,PartitionScheme=min_spiffs,CDCOnBoot=cdc" \
+            --warnings none \
+            --output-dir build \
+            esp32c3_multitool
+          ls -lh build
+
+      - name: Package firmware images
+        id: package
+        run: |
+          set -euo pipefail
+          VERSION=$(grep -oP '#define\s+FW_VERSION_STR\s+"\K[^"]+' esp32c3_multitool/app.cpp)
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          APP=build/esp32c3_multitool.ino.bin
+          BOOT=build/esp32c3_multitool.ino.bootloader.bin
+          PART=build/esp32c3_multitool.ino.partitions.bin
+          test -f "$APP" && test -f "$BOOT" && test -f "$PART"
+          APP_SIZE=$(stat -c%s "$APP")
+          APP_LIMIT=$((0x1E0000))
+          echo "App size: $APP_SIZE bytes (OTA slot limit $APP_LIMIT)"
+          test "$APP_SIZE" -lt "$APP_LIMIT"
+
+          python3 -m venv .venv-esptool
+          .venv-esptool/bin/pip install --quiet --upgrade pip esptool
+          BOOT_APP0=$(find "$HOME/.arduino15/packages/esp32" -name boot_app0.bin | head -n1)
+          test -f "$BOOT_APP0"
+
+          mkdir -p release
+          cp "$APP" "release/esp32c3_multitool_${VERSION}_app.bin"
+          .venv-esptool/bin/esptool --chip esp32c3 merge-bin \
+            -o "release/esp32c3_multitool_${VERSION}_merged.bin" \
+            --flash-mode dio --flash-freq 80m --flash-size 4MB --pad-to-size 4MB \
+            0x0 "$BOOT" 0x8000 "$PART" 0xe000 "$BOOT_APP0" 0x10000 "$APP"
+          cp README.md release/
+          (cd release && sha256sum *.bin > SHA256SUMS && cat SHA256SUMS && ls -lh)
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: esp32c3-multitool-firmware
+          path: release/*
+          if-no-files-found: error
+
+      - name: Publish rolling release
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.package.outputs.version }}
+        run: |
+          gh release view latest >/dev/null 2>&1 || \
+            gh release create latest \
+              --title "ESP32-C3 MultiTool WebUI (latest build)" \
+              --notes "Automated build of commit ${{ github.sha }} (firmware v${VERSION})."
+          gh release upload latest release/* --clobber
