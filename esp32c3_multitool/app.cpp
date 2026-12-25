@@ -220,6 +220,15 @@ static bool parseMac(const String &s, uint8_t out[6]) {
   return true;
 }
 
+static bool isHex64(const String &s) {
+  if (s.length() != 64) return false;
+  for (size_t i = 0; i < 64; i++) {
+    char c = s[i];
+    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return false;
+  }
+  return true;
+}
+
 static String jsonEscape(const String &in) {
   String out;
   out.reserve(in.length() + 8);
@@ -1095,8 +1104,9 @@ static void execRepeater(const String &upSsid, const String &upPass, const Strin
 
   String apSsid = apSsidIn.length() ? apSsidIn : upSsid;
   if (apSsid.length() > 32) apSsid = apSsid.substring(0, 32);
+  // When inheriting the upstream password keep a 64-hex-digit raw PSK intact
+  // so the local AP uses the exact same key as the upstream network.
   String apPass = apPassIn.length() ? apPassIn : upPass;
-  if (apPass.length() > 63) apPass = apPass.substring(0, 63);
   wifi_auth_mode_t auth = (apPass.length() >= 8) ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
   const char *apPassPtr = (auth == WIFI_AUTH_OPEN) ? nullptr : apPass.c_str();
 
@@ -1153,6 +1163,11 @@ static void execRepeater(const String &upSsid, const String &upPass, const Strin
   bool apOk = WiFi.softAP(apSsid.c_str(), apPassPtr, apCh, 0, 8, false, auth);
   if (apOk) esp_wifi_set_channel(apCh, WIFI_SECOND_CHAN_NONE);
   if (apOk) apOk = WiFi.softAPConfig(AP_IP, AP_IP, AP_MASK, AP_DHCP_START, REPEATER_DEFAULT_DNS);
+  if (!apOk) {
+    Serial.println(F("[repeater] local AP start failed, restoring idle AP"));
+    startIdleAP();
+    return;
+  }
   WiFi.mode(WIFI_AP_STA);
   applyMaxTxPower();
 
@@ -1648,7 +1663,10 @@ static void handleRepeater() {
   if (upSsid.length() == 0) { sendError(400, "Upstream SSID required"); return; }
   if (upSsid.length() > 32) { sendError(400, "Upstream SSID too long (max 32)"); return; }
   String upPass = server.hasArg("pass") ? server.arg("pass") : String("");
-  if (upPass.length() > 64) { sendError(400, "Upstream password too long (max 64)"); return; }
+  if (upPass.length() > 64 || (upPass.length() == 64 && !isHex64(upPass))) {
+    sendError(400, "Upstream password must be 8-63 characters or 64 hex digits");
+    return;
+  }
   if (upPass.length() > 0 && upPass.length() < 8) {
     sendError(400, "Upstream password must be empty (open) or at least 8 characters");
     return;
