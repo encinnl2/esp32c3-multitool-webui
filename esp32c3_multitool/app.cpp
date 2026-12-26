@@ -468,7 +468,7 @@ static bool setApDhcpDns(bool enable, IPAddress dns) {
 
 // Start the control AP. softAPConfig() must run before softAP() so the
 // static IP/DHCP settings are in place when the AP interface comes up, and
-// the softAP() result is checked with retries instead of failing silently
+// the softAP() result is checked instead of failing silently
 // (which left the board running with no visible SSID).
 static bool startControlAP(uint8_t channel) {
   WiFi.setSleep(false);
@@ -477,15 +477,11 @@ static bool startControlAP(uint8_t channel) {
   if (!WiFi.softAPConfig(AP_IP, AP_IP, AP_MASK)) {
     Serial.println(F("[ap] softAPConfig failed"));
   }
-  bool ok = false;
-  for (int attempt = 1; attempt <= 3 && !ok; attempt++) {
-    ok = WiFi.softAP(AP_SSID_DEFAULT, AP_PASS_DEFAULT, channel, 0, 4, false,
-                     WIFI_AUTH_WPA2_PSK);
-    Serial.printf("[ap] softAP attempt %d: %s ssid='%s' ip=%s ch=%u\n",
-                  attempt, ok ? "ok" : "FAILED", WiFi.softAPSSID().c_str(),
-                  WiFi.softAPIP().toString().c_str(), (unsigned)channel);
-    if (!ok) delay(250);
-  }
+  bool ok = WiFi.softAP(AP_SSID_DEFAULT, AP_PASS_DEFAULT, channel, 0, 4, false,
+                        WIFI_AUTH_WPA2_PSK);
+  Serial.printf("[ap] softAP: %s ssid='%s' ip=%s ch=%u\n",
+                ok ? "ok" : "FAILED", WiFi.softAPSSID().c_str(),
+                WiFi.softAPIP().toString().c_str(), (unsigned)channel);
   applyMaxTxPower();
   return ok;
 }
