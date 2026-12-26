@@ -486,6 +486,32 @@ static bool startControlAP(uint8_t channel) {
   return ok;
 }
 
+
+// Watchdog for the control AP: verify it is really up (mode, SSID, IP) and
+// restart it if any check fails. Runs only in idle AP mode so it never
+// interferes with other modes, with a cooldown between restarts.
+static void checkControlAP() {
+  if (currentMode != MODE_IDLE_AP) return;
+  static uint32_t lastCheck = 0;
+  static uint32_t lastRestart = 0;
+  uint32_t now = millis();
+  if (now - lastCheck < 3000) return;
+  lastCheck = now;
+  bool modeOk = (WiFi.getMode() & WIFI_MODE_AP) != 0;
+  bool ssidOk = WiFi.softAPSSID() == AP_SSID_DEFAULT;
+  bool ipOk = WiFi.softAPIP() != IPAddress(0, 0, 0, 0);
+  if (modeOk && ssidOk && ipOk) return;
+  Serial.printf("[ap] health check FAILED mode=%d ssid='%s' ip=%s\n",
+                (int)WiFi.getMode(), WiFi.softAPSSID().c_str(),
+                WiFi.softAPIP().toString().c_str());
+  if (now - lastRestart < 10000) return;
+  lastRestart = now;
+  Serial.println(F("[ap] restarting control AP"));
+  WiFi.softAPdisconnect(false);
+  delay(100);
+  startControlAP(AP_CHANNEL_DEF);
+}
+
 static void startIdleAP() {
   stopBleSpam();
   disableNapt();
@@ -1994,6 +2020,7 @@ void appLoop() {
   checkTimedExpiry();
   loopSta();
   loopCurrentMode();
+  checkControlAP();
   handleSerial();
   delay(1);
 }
