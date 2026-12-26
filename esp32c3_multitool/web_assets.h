@@ -94,7 +94,7 @@ a{color:var(--acc2)}
       <button class="primary" id="btnDeauth" disabled>Deauth Selected AP</button>
       <button id="btnDeauthAll">Deauth All</button>
     </div>
-    <p class="note">Selected AP = radio row in the scan table. Single-AP deauth keeps the control AP on the target channel with the same SSID/password (reconnect to C3-MultiTool to stop it). Deauth All hops channels 1-13, so use a positive duration: the web UI is unreachable until the timer restores the AP.</p>
+    <p class="note">Selected AP = radio row in the scan table. Single-AP deauth keeps the control AP on the target channel with the same configured SSID/password (reconnect to it to stop). Deauth All hops channels 1-13, so use a positive duration: the web UI is unreachable until the timer restores the AP.</p>
   </section>
 
   <section class="card">
@@ -124,6 +124,24 @@ a{color:var(--acc2)}
       <button class="danger" id="btnBleStop">Stop</button>
     </div>
     <p class="note" id="bleInfo">Idle. Wi-Fi + BLE share the same 2.4 GHz radio on the ESP32-C3; the softAP stays online while BLE advertises.</p>
+  </section>
+
+  <section class="card">
+    <h2>Jammer</h2>
+    <p class="mono-sm" id="jamInfo">Idle. Wi-Fi jammer floods deauth/disassociation and random beacons on one channel; BLE jammer floods non-connectable advertisements.</p>
+    <div class="row">
+      <div><label>Wi-Fi channel (1-13)</label><input type="number" id="jamWifiCh" min="1" max="13" value="1"></div>
+      <div><label>Wi-Fi duration (s, 0 = until Stop)</label><input type="number" id="jamWifiDur" min="0" max="3600" value="30"></div>
+    </div>
+    <div class="btns"><button class="primary" id="btnJamWifi">Start Wi-Fi Jammer</button></div>
+    <div class="row">
+      <div><label>BLE duration (s, 0 = until Stop)</label><input type="number" id="jamBleDur" min="0" max="3600" value="60"></div>
+    </div>
+    <div class="btns">
+      <button class="primary" id="btnJamBle">Start BLE Jammer</button>
+      <button class="danger" id="btnJamStop" disabled>Stop Jammer</button>
+    </div>
+    <p class="note">Wi-Fi jammer: floods deauth/disassociation frames and random beacons on the chosen channel at 15 dBm while the control AP stays online on that channel with the same SSID/password. Reconnect to the control AP (same credentials) to stop it on another channel. BLE jammer: floods non-connectable BLE advertisements while the softAP stays online (shared radio). Timed runs restore the idle AP; 0 runs until Stop / power-cycle.</p>
   </section>
 
   <section class="card">
@@ -185,18 +203,29 @@ a{color:var(--acc2)}
       <button class="primary" id="btnRepeater">Start Repeater</button>
       <button class="danger" id="btnRepStop">Stop Repeater</button>
     </div>
-    <p class="note">Joins the upstream 2.4 GHz network and shares it via NAT; DHCP clients get the upstream DNS. Selecting an AP in the scan table pins its BSSID and channel. By default the local AP reuses the upstream SSID and password (or stays open for an open upstream) and runs at <b>http://192.168.4.1/</b>; set a separate local SSID/password to keep a distinct AP name. If the local AP changes, reconnect to it to control or stop the repeater. Single radio: throughput is roughly halved.</p>
+    <p class="note">Joins the upstream 2.4 GHz network and shares it via NAT; DHCP clients get the upstream DNS. Scan first and select an upstream AP in the table: the selected BSSID/channel is pinned so the STA cannot associate with the local softAP. If you type an SSID manually, it must match a scanned result (the strongest matching AP is used). By default the local AP reuses the upstream SSID and password (or stays open for an open upstream) and runs at <b>http://192.168.4.1/</b>; set a separate local SSID/password to keep a distinct AP name. If the local AP changes, reconnect to it to control or stop the repeater. Single radio: throughput is roughly halved.</p>
   </section>
 
   <section class="card">
     <h2>Home Wi-Fi (AP + STA)</h2>
-    <p class="mono-sm" id="staInfo">Not linked. Linking keeps the C3 AP online and joins your router so OTA works from your LAN.</p>
+    <p class="mono-sm" id="staInfo">Not linked. Linking keeps the control AP online and joins your router so OTA works from your LAN.</p>
     <label>Router SSID</label><input type="text" id="wifiSsid" maxlength="32">
     <label>Password</label><input type="password" id="wifiPass" maxlength="64">
     <div class="btns">
       <button id="btnWifi">Connect</button>
       <button class="ghost" id="btnUnlink">Unlink / back to AP only</button>
     </div>
+  </section>
+
+  <section class="card">
+    <h2>Control AP Settings</h2>
+    <p class="mono-sm" id="apInfo">Current AP: -</p>
+    <label>Control AP SSID (1-32 characters)</label>
+    <input type="text" id="apSsidIn" maxlength="32" placeholder="C3-MultiTool">
+    <label>Control AP password (empty = open, 8-63 characters = WPA2)</label>
+    <input type="password" id="apPassIn" maxlength="63" placeholder="Leave empty for an open AP">
+    <div class="btns"><button class="primary" id="btnApSave">Save AP Settings</button></div>
+    <p class="note">Stored in flash (NVS) and applied immediately while the control AP is in use (idle, attacks, home link); changing SSID/password disconnects current clients, so reconnect with the new credentials and open <b>http://192.168.4.1/</b>. The saved password is not shown again; leaving the field empty switches the control AP to an open network. Portal, evil twin and repeater keep their own local AP names/security while active, and the saved control credentials apply when they stop or fall back.</p>
   </section>
 </main>
 <footer>Standalone ESP32-C3 SuperMini firmware &middot; web UI, captive portal, OTA. <a href="https://github.com/encinnl2/esp32c3-multitool-webui" target="_blank" rel="noreferrer">source</a></footer>
@@ -209,7 +238,7 @@ function toast(msg,bad){const t=$('toast');t.textContent=msg;t.className='show'+
 async function getJSON(u){const r=await fetch(u,{cache:'no-store'});if(!r.ok)throw new Error('HTTP '+r.status);return r.json();}
 async function post(u,data){const r=await fetch(u,{method:'POST',cache:'no-store',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams(data||{})});let j={};try{j=await r.json();}catch(e){}if(!r.ok||!j.ok)throw new Error(j.error||('HTTP '+r.status));return j;}
 function fmtUp(s){s=Math.max(0,s|0);const h=(s/3600)|0,m=((s%3600)/60)|0,x=s%60;return (h?h+'h ':'')+m+'m '+x+'s';}
-function modeLabel(m){return ({IDLE_AP:'IDLE / AP',DEAUTH:'DEAUTH',DEAUTH_ALL:'DEAUTH ALL',BEACON:'BEACON SPAM',PORTAL:'CAPTIVE PORTAL',EVIL_TWIN:'EVIL TWIN',BLE_SPAM:'BLE SPAM',REPEATER:'REPEATER'}[m]||m||'-');}
+function modeLabel(m){return ({IDLE_AP:'IDLE / AP',DEAUTH:'DEAUTH',DEAUTH_ALL:'DEAUTH ALL',BEACON:'BEACON SPAM',PORTAL:'CAPTIVE PORTAL',EVIL_TWIN:'EVIL TWIN',BLE_SPAM:'BLE SPAM',REPEATER:'REPEATER',JAMMER_WIFI:'WIFI JAMMER',JAMMER_BLE:'BLE JAMMER'}[m]||m||'-');}
 function renderStatus(){
   $('mMode').textContent=modeLabel(st.mode);
   $('mIp').textContent=(st.mode==='REPEATER'?st.ip:(st.staIp||st.ip))||'-';
@@ -234,6 +263,8 @@ function renderStatus(){
     }
   }
   if(st.ble)t+=(t?' | ':'')+'BLE spam running ('+(st.bleBursts||0)+' bursts)';
+  if(st.jammerWifi)t+=(t?' | ':'')+'Wi-Fi jammer ch '+(st.jammerChannel||1)+' ('+(st.jammerFrames||0)+' frames)'+(st.jammerError?(' - '+st.jammerError):'');
+  if(st.jammerBle)t+=(t?' | ':'')+'BLE jammer ('+(st.jammerBursts||0)+' bursts)'+(st.jammerError?(' - '+st.jammerError):'');
   $('banner').className='banner'+(t?' show':'');
   $('bannerText').textContent=t;
   const scanning=!!st.scanning;
@@ -250,7 +281,20 @@ function renderStatus(){
   $('btnRepeater').disabled=!idle||st.ble;
   $('btnRepStop').disabled=st.mode!=='REPEATER';
   $('btnWifi').disabled=!idle||st.ble;
+  $('btnJamWifi').disabled=!idle||st.ble;
+  $('btnJamBle').disabled=!idle||st.ble;
+  $('btnJamStop').disabled=!(st.jammerWifi||st.jammerBle);
   $('bleInfo').textContent=st.ble?('Active: '+(st.bleBursts||0)+' bursts'+(st.bleError?(' - '+st.bleError):'')):'Idle. Wi-Fi + BLE share the same 2.4 GHz radio on the ESP32-C3; the softAP stays online while BLE advertises.';
+  if(st.jammerWifi||st.jammerBle){
+    let s=st.jammerWifi?('Active: Wi-Fi jammer on channel '+(st.jammerChannel||1)+' - '+(st.jammerFrames||0)+' frames sent'):('Active: BLE jammer - '+(st.jammerBursts||0)+' bursts sent');
+    if(st.jammerError)s+=' - '+st.jammerError;
+    $('jamInfo').textContent=s;
+  }else{
+    $('jamInfo').textContent='Idle. Wi-Fi jammer floods deauth/disassociation and random beacons on one channel; BLE jammer floods non-connectable advertisements.';
+  }
+  const curAp=(st.apSsid||'-')+' ('+(st.apSecured?'WPA2':'OPEN')+')';
+  const cfgAp=(st.ctrlSsid||'-')+' ('+(st.ctrlSecured?'WPA2':'OPEN')+')';
+  $('apInfo').textContent='Current AP: '+curAp+' | saved control AP: '+cfgAp+(curAp!==cfgAp?' (applies when the control AP is active)':'');
   $('staInfo').textContent=st.staConnected?('Linked to "'+(st.staSsid||'')+'" at '+st.staIp):(st.staConnecting?'Connecting to "'+(st.staSsid||'')+'"...':'Not linked. Linking keeps the C3 AP online and joins your router so OTA works from your LAN.');
   if(st.mode==='REPEATER'){
     let s='Active: upstream "'+(st.staSsid||'')+'"';
@@ -307,6 +351,22 @@ $('btnRepeater').onclick=()=>{
   action(()=>post('/api/repeater',{ssid:ssid,pass:p,apssid:$('repApSsid').value.trim(),appass:ap,duration:$('repDur').value,bssid:repBssid}),'Repeater starting - reconnect to the local AP if its SSID/password changes');
 };
 $('btnRepStop').onclick=()=>{action(()=>post('/api/stop',{}),'Stopping repeater and restoring AP');};
+$('btnApSave').onclick=()=>{
+  const ssid=$('apSsidIn').value.trim();
+  const pass=$('apPassIn').value;
+  if(!ssid)return toast('Enter a control AP SSID',true);
+  if(ssid.length>32)return toast('SSID must be 32 characters or fewer',true);
+  if(pass.length&&pass.length<8)return toast('Password must be empty (open) or at least 8 characters',true);
+  if(pass.length>63)return toast('Password must be 63 characters or fewer',true);
+  action(async()=>{await post('/api/apsettings',{ssid:ssid,pass:pass});$('apSsidIn').value='';$('apPassIn').value='';},'AP settings saved - control AP will use the new SSID/password');
+};
+$('btnJamWifi').onclick=()=>{
+  const ch=parseInt($('jamWifiCh').value,10);
+  if(!(ch>=1&&ch<=13))return toast('Channel must be 1-13',true);
+  action(()=>post('/api/jammer/wifi',{ch:ch,duration:$('jamWifiDur').value}),'Wi-Fi jammer starting on channel '+ch+' - reconnect to the control AP on that channel to stop');
+};
+$('btnJamBle').onclick=()=>{action(()=>post('/api/jammer/ble',{duration:$('jamBleDur').value}),'BLE jammer starting');};
+$('btnJamStop').onclick=()=>{action(()=>post('/api/stop',{}),'Stopping jammer and restoring AP');};
 $('btnOta').onclick=()=>{
   const f=$('fwFile').files[0];
   if(!f)return toast('Choose a firmware .bin file first',true);

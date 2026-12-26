@@ -33,6 +33,24 @@ jobs:
       - name: Install NimBLE-Arduino 2.3.8
         run: arduino-cli lib install "NimBLE-Arduino@2.3.8"
 
+      - name: Allow raw 802.11 frame transmission (weaken sanity check)
+        run: |
+          set -euo pipefail
+          OBJCOPY=$(find "$HOME/.arduino15/packages/esp32/tools/esp-rv32" -type f -path '*/bin/riscv32-esp-elf-objcopy' | head -n1)
+          NM=$(find "$HOME/.arduino15/packages/esp32/tools/esp-rv32" -type f -path '*/bin/riscv32-esp-elf-nm' | head -n1)
+          test -n "$OBJCOPY" && test -x "$OBJCOPY"
+          test -n "$NM" && test -x "$NM"
+          FOUND=0
+          while IFS= read -r -d '' lib; do
+            echo "Weakening ieee80211_raw_frame_sanity_check in $lib"
+            "$OBJCOPY" --weaken-symbol=ieee80211_raw_frame_sanity_check "$lib" "$lib.tmp"
+            mv "$lib.tmp" "$lib"
+            "$NM" -A "$lib" | grep -E ' W ieee80211_raw_frame_sanity_check$' >/dev/null
+            FOUND=$((FOUND + 1))
+          done < <(find "$HOME/.arduino15/packages/esp32" -type f -path '*/esp32c3/lib/libnet80211.a' -print0)
+          test "$FOUND" -gt 0
+          echo "Patched $FOUND esp32c3 libnet80211.a archive(s)"
+
       - name: Compile firmware
         run: |
           arduino-cli compile \
