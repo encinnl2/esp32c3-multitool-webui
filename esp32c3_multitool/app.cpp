@@ -424,11 +424,10 @@ static void stopBleSpam() {
   if (wasBle) Serial.println(F("[ble] spam stopped"));
 }
 
-// Run every Wi-Fi mode at the maximum supported TX power. The IDF range is
-// 2-20 dBm in 0.25 dBm steps; 80 (20 dBm) is the top of the mapping table and
-// the configured PHY limit for ESP32-C3 (CONFIG_ESP_PHY_MAX_WIFI_TX_POWER=20).
+// Normal TX power. Max power (20 dBm) can brown out small boards like the
+// C3 Super Mini and make the AP disappear, so stay at a normal level.
 static void applyMaxTxPower() {
-  WiFi.setTxPower(WIFI_POWER_20dBm);
+  WiFi.setTxPower(WIFI_POWER_15dBm);
 }
 
 static void disableNapt() {
@@ -1992,7 +1991,7 @@ void appSetup() {
   while (!Serial && millis() - t0 < 1200) delay(10);
   Serial.println();
   Serial.println(F("=== ESP32-C3 SuperMini MultiTool ==="));
-  Serial.println(F("fw " FW_VERSION_STR " - BLE spam, deauth, beacon, portal, evil twin, repeater, OTA (TX max)"));
+  Serial.println(F("fw " FW_VERSION_STR " - BLE spam, deauth, beacon, portal, evil twin, repeater, OTA"));
 
   WiFi.persistent(false);
   WiFi.setHostname("c3-multitool");
