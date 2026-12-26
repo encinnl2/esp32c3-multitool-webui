@@ -466,6 +466,30 @@ static bool setApDhcpDns(bool enable, IPAddress dns) {
   return err == ESP_OK;
 }
 
+// Start the control AP. softAPConfig() must run before softAP() so the
+// static IP/DHCP settings are in place when the AP interface comes up, and
+// the softAP() result is checked with retries instead of failing silently
+// (which left the board running with no visible SSID).
+static bool startControlAP(uint8_t channel) {
+  WiFi.setSleep(false);
+  WiFi.mode(WIFI_AP);
+  delay(50);
+  if (!WiFi.softAPConfig(AP_IP, AP_IP, AP_MASK)) {
+    Serial.println(F("[ap] softAPConfig failed"));
+  }
+  bool ok = false;
+  for (int attempt = 1; attempt <= 3 && !ok; attempt++) {
+    ok = WiFi.softAP(AP_SSID_DEFAULT, AP_PASS_DEFAULT, channel, 0, 4, false,
+                     WIFI_AUTH_WPA2_PSK);
+    Serial.printf("[ap] softAP attempt %d: %s ssid='%s' ip=%s ch=%u\n",
+                  attempt, ok ? "ok" : "FAILED", WiFi.softAPSSID().c_str(),
+                  WiFi.softAPIP().toString().c_str(), (unsigned)channel);
+    if (!ok) delay(250);
+  }
+  applyMaxTxPower();
+  return ok;
+}
+
 static void startIdleAP() {
   stopBleSpam();
   disableNapt();
@@ -483,11 +507,7 @@ static void startIdleAP() {
     WiFi.disconnect(false, false);
     delay(20);
   }
-  WiFi.setSleep(false);
-  WiFi.mode(WIFI_AP);
-  WiFi.softAP(AP_SSID_DEFAULT, AP_PASS_DEFAULT, AP_CHANNEL_DEF, 0, 4, false, WIFI_AUTH_WPA2_PSK);
-  esp_wifi_set_channel(AP_CHANNEL_DEF, WIFI_SECOND_CHAN_NONE);
-  WiFi.softAPConfig(AP_IP, AP_IP, AP_MASK);
+  startControlAP(AP_CHANNEL_DEF);
   if (hadRepeaterDns) setApDhcpDns(false, IPAddress(0, 0, 0, 0));
   repeaterDhcpDns = IPAddress(0, 0, 0, 0);
   repeaterDnsSynced = false;
@@ -1016,11 +1036,7 @@ static void runScan() {
   }
   WiFi.scanDelete();
   if (!linked) {
-    WiFi.mode(WIFI_AP);
-    WiFi.softAP(AP_SSID_DEFAULT, AP_PASS_DEFAULT, AP_CHANNEL_DEF, 0, 4, false, WIFI_AUTH_WPA2_PSK);
-    esp_wifi_set_channel(AP_CHANNEL_DEF, WIFI_SECOND_CHAN_NONE);
-    WiFi.softAPConfig(AP_IP, AP_IP, AP_MASK);
-    applyMaxTxPower();
+    startControlAP(AP_CHANNEL_DEF);
   }
   scanInProgress = false;
   scanDone = true;
@@ -1031,10 +1047,7 @@ static void execWifiLink(const String &ssid, const String &pass) {
   stopBleSpam();
   dnsServer.stop();
   esp_wifi_set_promiscuous(false);
-  WiFi.mode(WIFI_AP);
-  WiFi.softAP(AP_SSID_DEFAULT, AP_PASS_DEFAULT, AP_CHANNEL_DEF, 0, 4, false, WIFI_AUTH_WPA2_PSK);
-  esp_wifi_set_channel(AP_CHANNEL_DEF, WIFI_SECOND_CHAN_NONE);
-  WiFi.softAPConfig(AP_IP, AP_IP, AP_MASK);
+  startControlAP(AP_CHANNEL_DEF);
   currentMode = MODE_IDLE_AP;
   attackEndsAt = 0;
   WiFi.mode(WIFI_AP_STA);
